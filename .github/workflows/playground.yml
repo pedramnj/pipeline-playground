@@ -1,0 +1,101 @@
+name: playground
+run-name: "playground · ${{ inputs.nonce }}"
+
+# Triggered only via the API (workflow_dispatch) by the pedramcv.me proxy, which
+# holds the scoped token. A visitor's code arrives base64-encoded and runs inside
+# a locked-down container. NOTHING here is trusted input, so every value is read
+# through `env:` (never interpolated into a run script) to defeat script injection.
+on:
+  workflow_dispatch:
+    inputs:
+      lang:
+        description: "javascript | python"
+        required: true
+      code:
+        description: "base64-encoded program"
+        required: true
+      nonce:
+        description: "correlation id (hex)"
+        required: true
+
+# The job needs no access to this repo whatsoever.
+permissions: {}
+
+# Strictly serialize runs so anonymous traffic can never fan out the runners.
+concurrency:
+  group: playground
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Decode program
+        env:
+          CODE_B64: ${{ inputs.code }}
+          LANG: ${{ inputs.lang }}
+        run: |
+          set -euo pipefail
+          case "$LANG" in
+            javascript|python) : ;;
+            *) echo "unsupported language: $LANG" >&2; exit 2 ;;
+          esac
+          mkdir -p sandbox
+          printf '%s' "$CODE_B64" | base64 -d > sandbox/program
+          BYTES=$(wc -c < sandbox/program)
+          echo "program is ${BYTES} bytes"
+          if [ "$BYTES" -gt 16384 ]; then echo "program too large" >&2; exit 2; fi
+
+      - name: Execute (no network · capped CPU/RAM/PIDs · 20s)
+        id: exec
+        env:
+          LANG: ${{ inputs.lang }}
+        run: |
+          set +e
+          if [ "$LANG" = "javascript" ]; then IMG="node:20-alpine";    RUN="node /sandbox/program";
+          else                                IMG="python:3.12-alpine"; RUN="python /sandbox/program"; fi
+          docker run --rm \
+            --network none \
+            --memory=256m --memory-swap=256m \
+            --cpus=1 --pids-limit=128 \
+            --cap-drop=ALL --security-opt=no-new-privileges \
+            --read-only --tmpfs /tmp:size=16m,exec \
+            -v "$PWD/sandbox:/sandbox:ro" -w /sandbox \
+            "$IMG" sh -c "timeout -s KILL 20 $RUN" > out.txt 2>&1
+          CODE=$?
+          # 124 = timeout, 137 = OOM/SIGKILL — surface them clearly
+          if [ "$CODE" = "124" ] || [ "$CODE" = "137" ]; then
+            echo "" >> out.txt
+            echo "[killed: exceeded the 20s / 256MB sandbox limit]" >> out.txt
+          fi
+          head -c 16384 out.txt > out.cap && mv out.cap out.txt
+          echo "exit_code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "----- captured output (exit $CODE) -----"
+          cat out.txt
+
+      - name: Report result to pedramcv.me
+        if: always()
+        env:
+          CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
+          NONCE: ${{ inputs.nonce }}
+          LANG: ${{ inputs.lang }}
+          EXIT_CODE: ${{ steps.exec.outputs.exit_code }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          [ -f out.txt ] || echo "(no output)" > out.txt
+          OUT_B64=$(base64 -w0 out.txt)
+          jq -nc \
+            --arg nonce "$NONCE" \
+            --arg lang "$LANG" \
+            --argjson exitCode "${EXIT_CODE:-1}" \
+            --arg outputB64 "$OUT_B64" \
+            --arg runId "$RUN_ID" \
+            '{nonce:$nonce, lang:$lang, exitCode:$exitCode, outputB64:$outputB64, runId:$runId}' \
+            > result.json
+          curl -fsS -X POST "https://pedramcv.me/api/result" \
+            -H "Content-Type: application/json" \
+            -H "X-Callback-Secret: $CALLBACK_SECRET" \
+            --data-binary @result.json \
+            || echo "callback to pedramcv.me failed (run still visible in Actions tab)"
