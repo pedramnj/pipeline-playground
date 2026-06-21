@@ -55,6 +55,8 @@ jobs:
           set +e
           if [ "$LANG" = "javascript" ]; then IMG="node:20-alpine";    RUN="node /sandbox/program";
           else                                IMG="python:3.12-alpine"; RUN="python /sandbox/program"; fi
+          # Pre-pull quietly so image-download chatter never lands in the captured output.
+          docker pull -q "$IMG" >/dev/null 2>&1 || true
           docker run --rm \
             --network none \
             --memory=256m --memory-swap=256m \
